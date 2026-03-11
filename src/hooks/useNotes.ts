@@ -12,6 +12,7 @@ export function useNotes() {
       y,
       title: '',
       content: '',
+      images: [],
       createdAt: Date.now(),
     };
     setNotes((prev) => [...prev, note]);

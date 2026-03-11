@@ -37,6 +37,7 @@ interface NoteNodeProps {
   note: Note;
   isActive: boolean;
   isDragging: boolean;
+  isSelected: boolean;
   isConnectionTarget: boolean;
   onMouseDown: (e: React.MouseEvent) => void;
   onAnchorMouseDown: (e: React.MouseEvent, side: Side) => void;
@@ -46,6 +47,7 @@ export function NoteNode({
   note,
   isActive,
   isDragging,
+  isSelected,
   isConnectionTarget,
   onMouseDown,
   onAnchorMouseDown,
@@ -72,11 +74,12 @@ export function NoteNode({
     >
       {/* Animated card */}
       <motion.div
-        layoutId={`note-card-${note.id}`}
         className={cn(
           'absolute inset-0 rounded-2xl bg-white border overflow-hidden',
           isConnectionTarget
             ? 'border-blue-400 ring-2 ring-blue-300/50'
+            : isSelected
+            ? 'border-blue-400 ring-2 ring-blue-400/40'
             : cn(
                 'border-stone-200/80 shadow-sm',
                 !isActive &&
@@ -92,20 +95,32 @@ export function NoteNode({
         }
       >
         <motion.div
-          className="h-full flex flex-col p-4"
+          className="h-full flex flex-col"
           animate={{ opacity: isActive ? 0 : 1 }}
           transition={{ duration: 0.08 }}
         >
-          <p className="text-[13px] font-semibold text-stone-800 truncate mb-1.5 leading-tight">
-            {note.title || <span className="text-stone-300 font-normal">Untitled</span>}
-          </p>
-          <p className="text-[12px] text-stone-400 leading-relaxed flex-1 overflow-hidden">
-            {note.content ? (
-              note.content.slice(0, 180)
-            ) : (
-              <span className="text-stone-300">Empty note</span>
+          {/* Image thumbnail */}
+          {note.images.length > 0 && (
+            <img
+              src={note.images[0].url}
+              alt=""
+              className="w-full h-[70px] object-cover shrink-0"
+              draggable={false}
+            />
+          )}
+          <div className={cn('flex flex-col p-4 flex-1 min-h-0', note.images.length > 0 && 'pt-2.5')}>
+            <p className="text-[13px] font-semibold text-stone-800 truncate mb-1 leading-tight">
+              {note.title || <span className="text-stone-300 font-normal">Untitled</span>}
+            </p>
+            {note.images.length === 0 && (
+              <p className="text-[12px] text-stone-400 leading-relaxed overflow-hidden">
+                {note.content || <span className="text-stone-300">Empty note</span>}
+              </p>
             )}
-          </p>
+            {note.images.length > 0 && note.content && (
+              <p className="text-[11px] text-stone-400 truncate">{note.content}</p>
+            )}
+          </div>
         </motion.div>
       </motion.div>
 

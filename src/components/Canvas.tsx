@@ -1,9 +1,14 @@
 import { useRef, useState, useEffect, useCallback } from 'react';
-import type { Note, Connection, Side, CanvasTransform } from '../types';
+import { nanoid } from 'nanoid';
+import { ImagePlus } from 'lucide-react';
+import type { Note, ImageNode, Connection, Side, CanvasTransform } from '../types';
 import { NoteNode, NOTE_W, NOTE_H } from './NoteNode';
+import { ImageNodeCard } from './ImageNodeCard';
 import { NoteEditor } from './NoteEditor';
 
-// ─── Connection geometry helpers ─────────────────────────────────────────────
+// ─── Geometry helpers ─────────────────────────────────────────────────────────
+
+type Bounds = { x: number; y: number; width: number; height: number };
 
 const SIDE_VEC: Record<Side, { x: number; y: number }> = {
   top:    { x: 0, y: -1 },
@@ -12,20 +17,24 @@ const SIDE_VEC: Record<Side, { x: number; y: number }> = {
   left:   { x: -1, y: 0 },
 };
 
-function getAnchorPoint(note: Note, side: Side) {
+function getAnchorPoint(b: Bounds, side: Side) {
   return {
-    x: side === 'left' ? note.x : side === 'right' ? note.x + NOTE_W : note.x + NOTE_W / 2,
-    y: side === 'top'  ? note.y : side === 'bottom' ? note.y + NOTE_H : note.y + NOTE_H / 2,
+    x: side === 'left' ? b.x : side === 'right' ? b.x + b.width  : b.x + b.width  / 2,
+    y: side === 'top'  ? b.y : side === 'bottom' ? b.y + b.height : b.y + b.height / 2,
   };
 }
 
-function getOpposingSides(a: Note, b: Note): { fromSide: Side; toSide: Side } {
-  const dx = (b.x + NOTE_W / 2) - (a.x + NOTE_W / 2);
-  const dy = (b.y + NOTE_H / 2) - (a.y + NOTE_H / 2);
+function getOpposingSides(a: Bounds, b: Bounds): { fromSide: Side; toSide: Side } {
+  const dx = (b.x + b.width  / 2) - (a.x + a.width  / 2);
+  const dy = (b.y + b.height / 2) - (a.y + a.height / 2);
   if (Math.abs(dx) >= Math.abs(dy)) {
-    return dx >= 0 ? { fromSide: 'right', toSide: 'left' } : { fromSide: 'left', toSide: 'right' };
+    return dx >= 0
+      ? { fromSide: 'right', toSide: 'left' }
+      : { fromSide: 'left',  toSide: 'right' };
   }
-  return dy >= 0 ? { fromSide: 'bottom', toSide: 'top' } : { fromSide: 'top', toSide: 'bottom' };
+  return dy >= 0
+    ? { fromSide: 'bottom', toSide: 'top'    }
+    : { fromSide: 'top',    toSide: 'bottom' };
 }
 
 function bezierPath(
@@ -37,27 +46,43 @@ function bezierPath(
 ): string {
   const f = SIDE_VEC[fromSide];
   const cp1 = { x: from.x + f.x * strength, y: from.y + f.y * strength };
-
   let cp2: { x: number; y: number };
   if (toSide) {
     const t = SIDE_VEC[toSide];
     cp2 = { x: to.x + t.x * strength, y: to.y + t.y * strength };
   } else {
-    // Draft line: pull cp back from cursor toward origin
     const dx = to.x - from.x;
     const dy = to.y - from.y;
     const len = Math.sqrt(dx * dx + dy * dy) || 1;
     const s = Math.min(strength, len * 0.4);
     cp2 = { x: to.x - (dx / len) * s, y: to.y - (dy / len) * s };
   }
-
   return `M ${from.x} ${from.y} C ${cp1.x} ${cp1.y} ${cp2.x} ${cp2.y} ${to.x} ${to.y}`;
 }
 
-// ─── Types ───────────────────────────────────────────────────────────────────
+function noteBounds(note: Note): Bounds {
+  return { x: note.x, y: note.y, width: NOTE_W, height: NOTE_H };
+}
+
+function findItemBounds(
+  id: string,
+  notes: Note[],
+  imageNodes: ImageNode[],
+): Bounds | null {
+  const note = notes.find((n) => n.id === id);
+  if (note) return noteBounds(note);
+  const img = imageNodes.find((n) => n.id === id);
+  if (img) return { x: img.x, y: img.y, width: img.width, height: img.height };
+  return null;
+}
+
+const IMG_MAX_W = 480;
+const IMG_MAX_H = 360;
+
+// ─── Types ────────────────────────────────────────────────────────────────────
 
 interface ConnectionDraft {
-  fromNoteId: string;
+  fromId: string;
   fromSide: Side;
   anchorX: number;
   anchorY: number;
@@ -70,17 +95,25 @@ interface CanvasProps {
   createNote: (x: number, y: number) => Note;
   updateNote: (id: string, updates: Partial<Note>) => void;
   deleteNote: (id: string) => void;
+  imageNodes: ImageNode[];
+  createImageNode: (x: number, y: number, url: string, w: number, h: number) => ImageNode;
+  updateImageNode: (id: string, updates: Partial<ImageNode>) => void;
+  deleteImageNode: (id: string) => void;
   connections: Connection[];
-  addConnection: (fromNoteId: string, toNoteId: string) => void;
+  addConnection: (fromId: string, toId: string) => void;
 }
 
-// ─── Component ───────────────────────────────────────────────────────────────
+// ─── Component ────────────────────────────────────────────────────────────────
 
 export function Canvas({
   notes,
   createNote,
   updateNote,
   deleteNote,
+  imageNodes,
+  createImageNode,
+  updateImageNode,
+  deleteImageNode,
   connections,
   addConnection,
 }: CanvasProps) {
@@ -92,27 +125,57 @@ export function Canvas({
 
   const notesRef = useRef(notes);
   notesRef.current = notes;
+  const imageNodesRef = useRef(imageNodes);
+  imageNodesRef.current = imageNodes;
+
+  // Keep stable refs to update fns for group drag (avoids stale closures)
+  const updateNoteRef = useRef(updateNote);
+  updateNoteRef.current = updateNote;
+  const updateImageNodeRef = useRef(updateImageNode);
+  updateImageNodeRef.current = updateImageNode;
 
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
   const [spaceHeld, setSpaceHeld] = useState(false);
 
-  // Canvas pan refs
+  // Canvas pan
   const isSpaceHeld = useRef(false);
   const isPanning = useRef(false);
   const didPan = useRef(false);
   const lastMouse = useRef({ x: 0, y: 0 });
 
-  // Note drag refs
-  const draggingNoteId = useRef<string | null>(null);
-  const draggingNotePos = useRef({ x: 0, y: 0 });
+  // Unified item drag (notes + image nodes)
+  const draggingItemId = useRef<string | null>(null);
+  const draggingItemPos = useRef({ x: 0, y: 0 });
+  const draggingUpdateFn = useRef<((id: string, pos: { x: number; y: number }) => void) | null>(null);
+  const draggingOnTap = useRef<(() => void) | null>(null);
   const dragMoved = useRef(false);
   const [draggingId, setDraggingId] = useState<string | null>(null);
+
+  // Group drag
+  const isGroupDrag = useRef(false);
+  const groupDragPositions = useRef(new Map<string, { x: number; y: number }>());
+
+  // Multi-selection
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const selectedIdsRef = useRef<Set<string>>(new Set());
+  selectedIdsRef.current = selectedIds;
+
+  // Rubber-band selection box (screen coords)
+  const isSelecting = useRef(false);
+  const selectionStart = useRef({ x: 0, y: 0 });
+  const selectionRectRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const [selectionBox, setSelectionBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const didSelect = useRef(false);
 
   // Connection draft
   const connectionDraftRef = useRef<ConnectionDraft | null>(null);
   const [connectionDraft, setConnectionDraft] = useState<ConnectionDraft | null>(null);
 
-  // ── Keyboard ────────────────────────────────────────────────────────────────
+  // Canvas image drop
+  const [isCanvasDragOver, setIsCanvasDragOver] = useState(false);
+  const ghostRef = useRef<HTMLDivElement>(null);
+
+  // ── Keyboard ──────────────────────────────────────────────────────────────
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -126,7 +189,10 @@ export function Canvas({
         isSpaceHeld.current = true;
         setSpaceHeld(true);
       }
-      if (e.code === 'Escape') setActiveNoteId(null);
+      if (e.code === 'Escape') {
+        setActiveNoteId(null);
+        setSelectedIds(new Set());
+      }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === 'Space') {
@@ -143,7 +209,7 @@ export function Canvas({
     };
   }, []);
 
-  // ── Wheel zoom ──────────────────────────────────────────────────────────────
+  // ── Wheel zoom ────────────────────────────────────────────────────────────
 
   useEffect(() => {
     const el = canvasRef.current;
@@ -151,21 +217,31 @@ export function Canvas({
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const t = transformRef.current;
-      const delta = e.ctrlKey ? e.deltaY * 0.01 : e.deltaY * 0.001;
-      const factor = Math.exp(-delta);
-      const newZoom = Math.min(4, Math.max(0.1, t.zoom * factor));
-      const ratio = newZoom / t.zoom;
-      setTransform({
-        x: e.clientX - (e.clientX - t.x) * ratio,
-        y: e.clientY - (e.clientY - t.y) * ratio,
-        zoom: newZoom,
-      });
+
+      if (e.ctrlKey) {
+        // Pinch-to-zoom (trackpad) or Ctrl+scroll (mouse wheel)
+        const factor = Math.exp(-e.deltaY * 0.01);
+        const newZoom = Math.min(4, Math.max(0.1, t.zoom * factor));
+        const ratio = newZoom / t.zoom;
+        setTransform({
+          x: e.clientX - (e.clientX - t.x) * ratio,
+          y: e.clientY - (e.clientY - t.y) * ratio,
+          zoom: newZoom,
+        });
+      } else {
+        // Two-finger scroll → pan (deltaX + deltaY both available on trackpad)
+        setTransform((prev) => ({
+          ...prev,
+          x: prev.x - e.deltaX,
+          y: prev.y - e.deltaY,
+        }));
+      }
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
   }, []);
 
-  // ── Mouse handlers ──────────────────────────────────────────────────────────
+  // ── Mouse handlers ────────────────────────────────────────────────────────
 
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
     if (isSpaceHeld.current) {
@@ -173,35 +249,71 @@ export function Canvas({
       didPan.current = false;
       lastMouse.current = { x: e.clientX, y: e.clientY };
       e.preventDefault();
+      return;
     }
+    // Start rubber-band selection on empty canvas
+    isSelecting.current = true;
+    selectionStart.current = { x: e.clientX, y: e.clientY };
+    selectionRectRef.current = null;
   }, []);
 
-  const handleNoteMouseDown = useCallback((e: React.MouseEvent, note: Note) => {
-    if (isSpaceHeld.current) return;
-    draggingNoteId.current = note.id;
-    draggingNotePos.current = { x: note.x, y: note.y };
-    dragMoved.current = false;
-    lastMouse.current = { x: e.clientX, y: e.clientY };
-  }, []);
+  // Unified drag start for any canvas item
+  const handleItemMouseDown = useCallback(
+    (
+      e: React.MouseEvent,
+      id: string,
+      pos: { x: number; y: number },
+      updateFn: (id: string, pos: { x: number; y: number }) => void,
+      onTap: (() => void) | null = null,
+    ) => {
+      if (isSpaceHeld.current) return;
+      draggingItemId.current = id;
+      draggingItemPos.current = pos;
+      draggingUpdateFn.current = updateFn;
+      draggingOnTap.current = onTap;
+      dragMoved.current = false;
+      lastMouse.current = { x: e.clientX, y: e.clientY };
 
-  const handleAnchorMouseDown = useCallback((e: React.MouseEvent, note: Note, side: Side) => {
-    e.stopPropagation();
-    const anchor = getAnchorPoint(note, side);
-    const draft: ConnectionDraft = {
-      fromNoteId: note.id,
-      fromSide: side,
-      anchorX: anchor.x,
-      anchorY: anchor.y,
-      cursorX: anchor.x,
-      cursorY: anchor.y,
-    };
-    connectionDraftRef.current = draft;
-    setConnectionDraft(draft);
-  }, []);
+      // Group drag: if this item is selected and multiple items are selected
+      const sel = selectedIdsRef.current;
+      if (sel.has(id) && sel.size > 1) {
+        isGroupDrag.current = true;
+        const positions = new Map<string, { x: number; y: number }>();
+        for (const sid of sel) {
+          const note = notesRef.current.find((n) => n.id === sid);
+          if (note) { positions.set(sid, { x: note.x, y: note.y }); continue; }
+          const img = imageNodesRef.current.find((n) => n.id === sid);
+          if (img) { positions.set(sid, { x: img.x, y: img.y }); }
+        }
+        groupDragPositions.current = positions;
+      } else {
+        isGroupDrag.current = false;
+        groupDragPositions.current.clear();
+      }
+    },
+    [],
+  );
+
+  const handleAnchorMouseDown = useCallback(
+    (e: React.MouseEvent, item: Bounds & { id: string }, side: Side) => {
+      e.stopPropagation();
+      const anchor = getAnchorPoint(item, side);
+      const draft: ConnectionDraft = {
+        fromId: item.id,
+        fromSide: side,
+        anchorX: anchor.x,
+        anchorY: anchor.y,
+        cursorX: anchor.x,
+        cursorY: anchor.y,
+      };
+      connectionDraftRef.current = draft;
+      setConnectionDraft(draft);
+    },
+    [],
+  );
 
   const handleMouseMove = useCallback(
     (e: React.MouseEvent) => {
-      // Connection draft takes priority
       if (connectionDraftRef.current) {
         const t = transformRef.current;
         const updated: ConnectionDraft = {
@@ -214,26 +326,54 @@ export function Canvas({
         return;
       }
 
-      if (draggingNoteId.current) {
+      if (draggingItemId.current) {
         const dx = e.clientX - lastMouse.current.x;
         const dy = e.clientY - lastMouse.current.y;
         lastMouse.current = { x: e.clientX, y: e.clientY };
 
         if (!dragMoved.current && (Math.abs(dx) > 3 || Math.abs(dy) > 3)) {
           dragMoved.current = true;
-          setDraggingId(draggingNoteId.current);
+          setDraggingId(draggingItemId.current);
           document.body.style.cursor = 'grabbing';
         }
 
         if (dragMoved.current) {
           const zoom = transformRef.current.zoom;
-          draggingNotePos.current = {
-            x: draggingNotePos.current.x + dx / zoom,
-            y: draggingNotePos.current.y + dy / zoom,
-          };
-          updateNote(draggingNoteId.current, {
-            x: draggingNotePos.current.x,
-            y: draggingNotePos.current.y,
+          const dx_c = dx / zoom;
+          const dy_c = dy / zoom;
+          if (isGroupDrag.current) {
+            for (const [sid, pos] of groupDragPositions.current) {
+              const newPos = { x: pos.x + dx_c, y: pos.y + dy_c };
+              groupDragPositions.current.set(sid, newPos);
+              if (notesRef.current.some((n) => n.id === sid)) {
+                updateNoteRef.current(sid, newPos);
+              } else {
+                updateImageNodeRef.current(sid, newPos);
+              }
+            }
+          } else {
+            draggingItemPos.current = {
+              x: draggingItemPos.current.x + dx_c,
+              y: draggingItemPos.current.y + dy_c,
+            };
+            draggingUpdateFn.current?.(draggingItemId.current, draggingItemPos.current);
+          }
+        }
+        return;
+      }
+
+      if (isSelecting.current) {
+        const sx = selectionStart.current.x;
+        const sy = selectionStart.current.y;
+        const dx = e.clientX - sx;
+        const dy = e.clientY - sy;
+        if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+          selectionRectRef.current = { x1: sx, y1: sy, x2: e.clientX, y2: e.clientY };
+          setSelectionBox({
+            x: Math.min(sx, e.clientX),
+            y: Math.min(sy, e.clientY),
+            w: Math.abs(dx),
+            h: Math.abs(dy),
           });
         }
         return;
@@ -246,52 +386,90 @@ export function Canvas({
       lastMouse.current = { x: e.clientX, y: e.clientY };
       setTransform((prev) => ({ ...prev, x: prev.x + dx, y: prev.y + dy }));
     },
-    [updateNote],
+    [],
   );
 
   const handleMouseUp = useCallback(
     (e: React.MouseEvent) => {
-      // Complete or cancel a connection draft
       if (connectionDraftRef.current) {
         const draft = connectionDraftRef.current;
         const t = transformRef.current;
-        const canvasX = (e.clientX - t.x) / t.zoom;
-        const canvasY = (e.clientY - t.y) / t.zoom;
+        const cx = (e.clientX - t.x) / t.zoom;
+        const cy = (e.clientY - t.y) / t.zoom;
 
-        const targetNote = notesRef.current.find(
-          (n) =>
-            n.id !== draft.fromNoteId &&
-            canvasX >= n.x &&
-            canvasX <= n.x + NOTE_W &&
-            canvasY >= n.y &&
-            canvasY <= n.y + NOTE_H,
-        );
+        const targetId =
+          notesRef.current.find(
+            (n) =>
+              n.id !== draft.fromId &&
+              cx >= n.x && cx <= n.x + NOTE_W &&
+              cy >= n.y && cy <= n.y + NOTE_H,
+          )?.id ??
+          imageNodesRef.current.find(
+            (n) =>
+              n.id !== draft.fromId &&
+              cx >= n.x && cx <= n.x + n.width &&
+              cy >= n.y && cy <= n.y + n.height,
+          )?.id ??
+          null;
 
-        if (targetNote) {
-          addConnection(draft.fromNoteId, targetNote.id);
+        if (targetId) {
+          addConnection(draft.fromId, targetId);
         } else {
-          const newNote = createNote(canvasX - NOTE_W / 2, canvasY - NOTE_H / 2);
-          addConnection(draft.fromNoteId, newNote.id);
+          const newNote = createNote(cx - NOTE_W / 2, cy - NOTE_H / 2);
+          addConnection(draft.fromId, newNote.id);
           setActiveNoteId(newNote.id);
         }
 
         connectionDraftRef.current = null;
         setConnectionDraft(null);
-        didPan.current = true; // block canvas click
+        didPan.current = true;
         return;
       }
 
-      // Commit or click-open a note drag
-      if (draggingNoteId.current) {
+      if (draggingItemId.current) {
         if (!dragMoved.current) {
-          setActiveNoteId(draggingNoteId.current);
+          draggingOnTap.current?.();
         } else {
-          didPan.current = true; // block canvas click
+          didPan.current = true;
         }
-        draggingNoteId.current = null;
+        draggingItemId.current = null;
         dragMoved.current = false;
+        draggingUpdateFn.current = null;
+        draggingOnTap.current = null;
+        isGroupDrag.current = false;
+        groupDragPositions.current.clear();
         setDraggingId(null);
         document.body.style.cursor = '';
+        return;
+      }
+
+      if (isSelecting.current) {
+        isSelecting.current = false;
+        const rect = selectionRectRef.current;
+        selectionRectRef.current = null;
+        setSelectionBox(null);
+
+        if (rect) {
+          const t = transformRef.current;
+          const cx1 = (Math.min(rect.x1, rect.x2) - t.x) / t.zoom;
+          const cy1 = (Math.min(rect.y1, rect.y2) - t.y) / t.zoom;
+          const cx2 = (Math.max(rect.x1, rect.x2) - t.x) / t.zoom;
+          const cy2 = (Math.max(rect.y1, rect.y2) - t.y) / t.zoom;
+
+          const newSelected = new Set<string>();
+          for (const note of notesRef.current) {
+            if (note.x < cx2 && note.x + NOTE_W > cx1 && note.y < cy2 && note.y + NOTE_H > cy1) {
+              newSelected.add(note.id);
+            }
+          }
+          for (const img of imageNodesRef.current) {
+            if (img.x < cx2 && img.x + img.width > cx1 && img.y < cy2 && img.y + img.height > cy1) {
+              newSelected.add(img.id);
+            }
+          }
+          setSelectedIds(newSelected);
+          didSelect.current = true;
+        }
         return;
       }
 
@@ -302,39 +480,97 @@ export function Canvas({
 
   const handleCanvasClick = useCallback(
     (e: React.MouseEvent) => {
-      if (didPan.current) {
-        didPan.current = false;
-        return;
-      }
+      if (didPan.current) { didPan.current = false; return; }
       if (isSpaceHeld.current) return;
       if (activeNoteId) return;
+      // After a selection drag, suppress the click entirely
+      if (didSelect.current) { didSelect.current = false; return; }
+      // Plain click while items are selected → deselect, don't create note
+      if (selectedIdsRef.current.size > 0) {
+        setSelectedIds(new Set());
+        return;
+      }
 
       const t = transformRef.current;
-      const canvasX = (e.clientX - t.x) / t.zoom - NOTE_W / 2;
-      const canvasY = (e.clientY - t.y) / t.zoom - NOTE_H / 2;
-      const newNote = createNote(canvasX, canvasY);
+      const newNote = createNote(
+        (e.clientX - t.x) / t.zoom - NOTE_W / 2,
+        (e.clientY - t.y) / t.zoom - NOTE_H / 2,
+      );
       setActiveNoteId(newNote.id);
     },
     [activeNoteId, createNote],
   );
 
-  // ── Derived state ───────────────────────────────────────────────────────────
+  // ── Canvas file drop ──────────────────────────────────────────────────────
+
+  const handleCanvasDragOver = useCallback((e: React.DragEvent) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    if (ghostRef.current) {
+      ghostRef.current.style.transform =
+        `translate(${e.clientX - (IMG_MAX_W * transform.zoom) / 2}px, ${e.clientY - (IMG_MAX_H * transform.zoom) / 2}px)`;
+    }
+    setIsCanvasDragOver(true);
+  }, [transform.zoom]);
+
+  const handleCanvasDragLeave = useCallback((e: React.DragEvent) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+      setIsCanvasDragOver(false);
+    }
+  }, []);
+
+  const handleCanvasDrop = useCallback(
+    (e: React.DragEvent) => {
+      e.preventDefault();
+      setIsCanvasDragOver(false);
+
+      const imageFiles = Array.from(e.dataTransfer.files).filter((f) =>
+        f.type.startsWith('image/'),
+      );
+      if (!imageFiles.length) return;
+
+      const t = transformRef.current;
+      const dropX = (e.clientX - t.x) / t.zoom;
+      const dropY = (e.clientY - t.y) / t.zoom;
+
+      imageFiles.forEach((file, i) => {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+          const ratio = Math.min(IMG_MAX_W / img.naturalWidth, IMG_MAX_H / img.naturalHeight, 1);
+          const w = Math.round(img.naturalWidth * ratio);
+          const h = Math.round(img.naturalHeight * ratio);
+          // Offset multiple images slightly so they don't stack exactly
+          createImageNode(dropX - w / 2 + i * 24, dropY - h / 2 + i * 24, url, w, h);
+        };
+        img.src = url;
+      });
+    },
+    [createImageNode],
+  );
+
+  // ── Derived ───────────────────────────────────────────────────────────────
 
   const activeNote = notes.find((n) => n.id === activeNoteId) ?? null;
 
-  // Which note is the cursor hovering during a connection draw?
   const connectionTargetId = connectionDraft
-    ? (notes.find(
+    ? (notesRef.current.find(
         (n) =>
-          n.id !== connectionDraft.fromNoteId &&
-          connectionDraft.cursorX >= n.x &&
-          connectionDraft.cursorX <= n.x + NOTE_W &&
-          connectionDraft.cursorY >= n.y &&
-          connectionDraft.cursorY <= n.y + NOTE_H,
-      )?.id ?? null)
+          n.id !== connectionDraft.fromId &&
+          connectionDraft.cursorX >= n.x && connectionDraft.cursorX <= n.x + NOTE_W &&
+          connectionDraft.cursorY >= n.y && connectionDraft.cursorY <= n.y + NOTE_H,
+      )?.id ??
+      imageNodesRef.current.find(
+        (n) =>
+          n.id !== connectionDraft.fromId &&
+          connectionDraft.cursorX >= n.x && connectionDraft.cursorX <= n.x + n.width &&
+          connectionDraft.cursorY >= n.y && connectionDraft.cursorY <= n.y + n.height,
+      )?.id ??
+      null)
     : null;
 
-  // ── Render ──────────────────────────────────────────────────────────────────
+  // ── Render ────────────────────────────────────────────────────────────────
 
   return (
     <div
@@ -349,6 +585,9 @@ export function Canvas({
       onMouseMove={handleMouseMove}
       onMouseUp={handleMouseUp}
       onClick={handleCanvasClick}
+      onDragOver={handleCanvasDragOver}
+      onDragLeave={handleCanvasDragLeave}
+      onDrop={handleCanvasDrop}
     >
       {/* Canvas world */}
       <div
@@ -363,25 +602,21 @@ export function Canvas({
         <svg
           style={{
             position: 'absolute',
-            top: 0,
-            left: 0,
-            width: 0,
-            height: 0,
+            top: 0, left: 0,
+            width: 0, height: 0,
             overflow: 'visible',
             pointerEvents: 'none',
           }}
         >
           {connections.map((conn) => {
-            const fromNote = notes.find((n) => n.id === conn.fromNoteId);
-            const toNote = notes.find((n) => n.id === conn.toNoteId);
-            if (!fromNote || !toNote) return null;
-            const { fromSide, toSide } = getOpposingSides(fromNote, toNote);
-            const from = getAnchorPoint(fromNote, fromSide);
-            const to = getAnchorPoint(toNote, toSide);
+            const from = findItemBounds(conn.fromId, notes, imageNodes);
+            const to   = findItemBounds(conn.toId,   notes, imageNodes);
+            if (!from || !to) return null;
+            const { fromSide, toSide } = getOpposingSides(from, to);
             return (
               <path
                 key={conn.id}
-                d={bezierPath(from, fromSide, to, toSide)}
+                d={bezierPath(getAnchorPoint(from, fromSide), fromSide, getAnchorPoint(to, toSide), toSide)}
                 fill="none"
                 stroke="#c8c3be"
                 strokeWidth={1.5}
@@ -390,7 +625,6 @@ export function Canvas({
             );
           })}
 
-          {/* Draft line */}
           {connectionDraft && (
             <path
               d={bezierPath(
@@ -408,6 +642,24 @@ export function Canvas({
           )}
         </svg>
 
+        {/* Image nodes */}
+        {imageNodes.map((node) => (
+          <ImageNodeCard
+            key={node.id}
+            node={node}
+            isDragging={node.id === draggingId}
+            isSelected={selectedIds.has(node.id)}
+            isConnectionTarget={node.id === connectionTargetId}
+            onMouseDown={(e) =>
+              handleItemMouseDown(e, node.id, { x: node.x, y: node.y }, updateImageNode)
+            }
+            onAnchorMouseDown={(e, side) =>
+              handleAnchorMouseDown(e, { id: node.id, x: node.x, y: node.y, width: node.width, height: node.height }, side)
+            }
+            onDelete={() => deleteImageNode(node.id)}
+          />
+        ))}
+
         {/* Notes */}
         {notes.map((note) => (
           <NoteNode
@@ -415,9 +667,16 @@ export function Canvas({
             note={note}
             isActive={note.id === activeNoteId}
             isDragging={note.id === draggingId}
+            isSelected={selectedIds.has(note.id)}
             isConnectionTarget={note.id === connectionTargetId}
-            onMouseDown={(e) => handleNoteMouseDown(e, note)}
-            onAnchorMouseDown={(e, side) => handleAnchorMouseDown(e, note, side)}
+            onMouseDown={(e) =>
+              handleItemMouseDown(e, note.id, { x: note.x, y: note.y }, updateNote, () =>
+                setActiveNoteId(note.id),
+              )
+            }
+            onAnchorMouseDown={(e, side) =>
+              handleAnchorMouseDown(e, { id: note.id, x: note.x, y: note.y, width: NOTE_W, height: NOTE_H }, side)
+            }
           />
         ))}
       </div>
@@ -427,11 +686,28 @@ export function Canvas({
         note={activeNote}
         onClose={() => setActiveNoteId(null)}
         onUpdate={updateNote}
-        onDelete={(id) => {
-          deleteNote(id);
-          setActiveNoteId(null);
-        }}
+        onDelete={(id) => { deleteNote(id); setActiveNoteId(null); }}
       />
+
+      {/* Ghost note for canvas drop */}
+      <div
+        ref={ghostRef}
+        className="fixed top-0 left-0 pointer-events-none z-30 rounded-xl border-2 border-dashed border-blue-300 bg-blue-50/70 flex flex-col items-center justify-center gap-2 transition-opacity duration-150"
+        style={{
+          width: IMG_MAX_W * transform.zoom,
+          height: IMG_MAX_H * transform.zoom,
+          opacity: isCanvasDragOver ? 1 : 0,
+        }}
+      >
+        <ImagePlus
+          size={Math.max(14, 24 * transform.zoom)}
+          className="text-blue-300"
+          strokeWidth={1.5}
+        />
+        <span className="text-blue-400 font-medium" style={{ fontSize: Math.max(9, 12 * transform.zoom) }}>
+          Drop image
+        </span>
+      </div>
 
       {/* Top bar */}
       <header className="fixed top-0 left-0 right-0 z-30 flex items-center justify-between px-6 py-5 pointer-events-none">
@@ -443,15 +719,28 @@ export function Canvas({
         </span>
       </header>
 
-      {/* Empty state hint */}
-      {notes.length === 0 && (
+      {/* Rubber-band selection box */}
+      {selectionBox && (
+        <div
+          style={{
+            position: 'fixed',
+            left: selectionBox.x,
+            top: selectionBox.y,
+            width: selectionBox.w,
+            height: selectionBox.h,
+            background: 'rgba(59, 130, 246, 0.07)',
+            border: '1.5px solid rgba(59, 130, 246, 0.4)',
+            borderRadius: 3,
+            pointerEvents: 'none',
+            zIndex: 25,
+          }}
+        />
+      )}
+
+      {notes.length === 0 && imageNodes.length === 0 && (
         <div className="fixed bottom-8 left-1/2 -translate-x-1/2 z-10 pointer-events-none">
           <p className="text-[12px] text-stone-300 text-center leading-6 select-none">
-            Click anywhere to create a note
-            <span className="mx-2 text-stone-200">·</span>
-            Hold <kbd className="font-sans">Space</kbd> + drag to pan
-            <span className="mx-2 text-stone-200">·</span>
-            Scroll to zoom
+            Click to create a note · Drag an image onto the canvas · Hold <kbd className="font-sans">Space</kbd> + drag to pan
           </p>
         </div>
       )}
