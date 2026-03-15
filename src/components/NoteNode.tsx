@@ -1,4 +1,3 @@
-import { motion } from 'framer-motion';
 import { cn } from '../lib/utils';
 import type { Note, Side } from '../types';
 
@@ -73,7 +72,7 @@ export function NoteNode({
       onClick={(e) => e.stopPropagation()}
     >
       {/* Animated card */}
-      <motion.div
+      <div
         className={cn(
           'absolute inset-0 rounded-2xl bg-white border overflow-hidden',
           isConnectionTarget
@@ -87,18 +86,8 @@ export function NoteNode({
                   'group-hover/note:shadow-md group-hover/note:border-stone-300 transition-shadow duration-150',
               ),
         )}
-        animate={{ opacity: isActive ? 0 : 1 }}
-        transition={
-          isDragging
-            ? { layout: { duration: 0 }, opacity: { duration: 0.15 } }
-            : { duration: 0.15 }
-        }
       >
-        <motion.div
-          className="h-full flex flex-col"
-          animate={{ opacity: isActive ? 0 : 1 }}
-          transition={{ duration: 0.08 }}
-        >
+        <div className="h-full flex flex-col">
           {/* Image thumbnail */}
           {note.images.length > 0 && (
             <img
@@ -121,8 +110,8 @@ export function NoteNode({
               <p className="text-[11px] text-stone-400 truncate">{note.content}</p>
             )}
           </div>
-        </motion.div>
-      </motion.div>
+        </div>
+      </div>
 
       {/* Anchor points — only show when not open */}
       {!isActive &&

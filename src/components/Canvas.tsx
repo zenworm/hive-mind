@@ -162,14 +162,18 @@ export function Canvas({
 
   // Rubber-band selection box (screen coords)
   const isSelecting = useRef(false);
+  const didSelect = useRef(false); // true after rubber-band mouseup so the click event doesn't immediately deselect
   const selectionStart = useRef({ x: 0, y: 0 });
   const selectionRectRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
   const [selectionBox, setSelectionBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
-  const didSelect = useRef(false);
 
   // Connection draft
   const connectionDraftRef = useRef<ConnectionDraft | null>(null);
   const [connectionDraft, setConnectionDraft] = useState<ConnectionDraft | null>(null);
+
+  // Canvas centering animation (when opening a note)
+  // const [isAnimatingCenter, setIsAnimatingCenter] = useState(false);
+  // const animatingCenterTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Canvas image drop
   const [isCanvasDragOver, setIsCanvasDragOver] = useState(false);
@@ -244,6 +248,13 @@ export function Canvas({
   // ── Mouse handlers ────────────────────────────────────────────────────────
 
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
+    // Any interaction cancels the centering transition so panning is instant
+    // if (animatingCenterTimer.current) {
+    //   clearTimeout(animatingCenterTimer.current);
+    //   animatingCenterTimer.current = null;
+    // }
+    // setIsAnimatingCenter(false);
+
     if (isSpaceHeld.current) {
       isPanning.current = true;
       didPan.current = false;
@@ -251,10 +262,11 @@ export function Canvas({
       e.preventDefault();
       return;
     }
-    // Start rubber-band selection on empty canvas
-    isSelecting.current = true;
+    // Record where the mouse went down on empty canvas (selection start)
     selectionStart.current = { x: e.clientX, y: e.clientY };
     selectionRectRef.current = null;
+    isSelecting.current = true;
+    didSelect.current = false; // new interaction — any pending guard is stale
   }, []);
 
   // Unified drag start for any canvas item
@@ -267,6 +279,12 @@ export function Canvas({
       onTap: (() => void) | null = null,
     ) => {
       if (isSpaceHeld.current) return;
+      // Item mousedown stops propagation so canvas handleMouseDown won't run;
+      // clear isSelecting/didSelect so stale values don't affect the next interaction.
+      isSelecting.current = false;
+      didSelect.current = false;
+      selectionRectRef.current = null;
+      setSelectionBox(null);
       draggingItemId.current = id;
       draggingItemPos.current = pos;
       draggingUpdateFn.current = updateFn;
@@ -362,6 +380,7 @@ export function Canvas({
         return;
       }
 
+      // Rubber-band selection
       if (isSelecting.current) {
         const sx = selectionStart.current.x;
         const sy = selectionStart.current.y;
@@ -468,6 +487,9 @@ export function Canvas({
             }
           }
           setSelectedIds(newSelected);
+          // The browser fires a click event after mouseup on the same element
+          // even after a drag. Guard against handleCanvasClick immediately
+          // clearing the selection we just set.
           didSelect.current = true;
         }
         return;
@@ -480,11 +502,14 @@ export function Canvas({
 
   const handleCanvasClick = useCallback(
     (e: React.MouseEvent) => {
-      if (didPan.current) { didPan.current = false; return; }
+      if (didSelect.current) { didSelect.current = false; return; }
+      if (didPan.current) {
+        didPan.current = false;
+        if (selectedIdsRef.current.size > 0) setSelectedIds(new Set());
+        return;
+      }
       if (isSpaceHeld.current) return;
       if (activeNoteId) return;
-      // After a selection drag, suppress the click entirely
-      if (didSelect.current) { didSelect.current = false; return; }
       // Plain click while items are selected → deselect, don't create note
       if (selectedIdsRef.current.size > 0) {
         setSelectedIds(new Set());
@@ -596,6 +621,9 @@ export function Canvas({
           transformOrigin: '0 0',
           transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.zoom})`,
           willChange: 'transform',
+          // transition: isAnimatingCenter
+          //   ? 'transform 0.42s cubic-bezier(0.4, 0, 0.2, 1)'
+          //   : undefined,
         }}
       >
         {/* Connection lines */}
@@ -670,9 +698,21 @@ export function Canvas({
             isSelected={selectedIds.has(note.id)}
             isConnectionTarget={note.id === connectionTargetId}
             onMouseDown={(e) =>
-              handleItemMouseDown(e, note.id, { x: note.x, y: note.y }, updateNote, () =>
-                setActiveNoteId(note.id),
-              )
+              handleItemMouseDown(e, note.id, { x: note.x, y: note.y }, updateNote, () => {
+                // Center the note in the viewport, then open the modal
+                // const t = transformRef.current;
+                // const vw = window.innerWidth;
+                // const vh = window.innerHeight;
+                // setTransform({
+                //   x: vw / 2 - (note.x + NOTE_W / 2) * t.zoom,
+                //   y: vh / 2 - (note.y + NOTE_H / 2) * t.zoom,
+                //   zoom: t.zoom,
+                // });
+                // setIsAnimatingCenter(true);
+                // if (animatingCenterTimer.current) clearTimeout(animatingCenterTimer.current);
+                // animatingCenterTimer.current = setTimeout(() => setIsAnimatingCenter(false), 500);
+                setActiveNoteId(note.id);
+              })
             }
             onAnchorMouseDown={(e, side) =>
               handleAnchorMouseDown(e, { id: note.id, x: note.x, y: note.y, width: NOTE_W, height: NOTE_H }, side)
